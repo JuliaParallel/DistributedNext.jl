@@ -17,6 +17,97 @@ function call_on(f, wid, tid)
     end
 end
 
+mutable struct RemoteRefFinalizerTrigger end
+
+@noinline function arm_remote_ref_finalizer(r, called)
+    trigger = RemoteRefFinalizerTrigger()
+    finalizer(trigger) do _
+        called[] = true
+        # Exercise the library finalizer in a real GC context, without relying
+        # on the optimizer dropping its last root for `r` at a particular line.
+        DistributedNext.finalize_ref(r)
+    end
+    nothing
+end
+
+function capture_remote_ref_finalizers()
+    mktemp() do _, io
+        redirect_stderr(io) do
+            for _ in 1:4
+                GC.gc(true)
+            end
+        end
+        flush(io)
+        seekstart(io)
+        read(io, String)
+    end
+end
+
+@testset "Remote reference finalizers defer process-registry locking" begin
+    procs_added = addprocs(1; exeflags)
+    pid = only(procs_added)
+    try
+        capture_remote_ref_finalizers() # compile before holding a registry
+        for registry in (:map_del_wrkr, :map_pid_wrkr), kind in (:channel, :future)
+            r = kind === :channel ? RemoteChannel(pid) : remotecall(identity, pid, nothing)
+            kind === :channel && put!(r, nothing) # allocate its lazy backing store
+            wait(r) # wait without caching a Future's value in this process
+            rid = remoteref_id(r)
+            @test remotecall_fetch(pid, rid) do id
+                lock(DistributedNext.CTX[].client_refs.lock) do
+                    haskey(DistributedNext.CTX[].pgrp.refs, id)
+                end
+            end
+            kind === :future && @test (@atomic r.v) === nothing
+            held = Channel{Nothing}(1)
+            release = Base.Event()
+            locked = Threads.Atomic{Bool}(false)
+            registry_lock = getproperty(DistributedNext.CTX[], registry).lock
+            owner = Threads.@spawn lock(registry_lock) do
+                locked[] = true
+                put!(held, nothing)
+                try
+                    wait(release)
+                finally
+                    locked[] = false
+                end
+            end
+            @test timedwait(() -> isready(held) || istaskdone(owner), 30) === :ok
+            istaskdone(owner) && fetch(owner)
+            @test isready(held)
+            called = Ref(false)
+            # A failed regression remains bounded even if finalization waits.
+            rescue = Timer(_ -> notify(release), 30)
+            captured = ""
+            held_during_gc = finalized = false
+            try
+                arm_remote_ref_finalizer(r, called)
+                captured = capture_remote_ref_finalizers()
+                held_during_gc = locked[]
+                finalized = r.where == 0
+            finally
+                notify(release)
+                fetch(owner)
+                close(rescue)
+                finalize(r)
+            end
+            @test called[]
+            @test held_during_gc
+            @test finalized
+            @test !occursin("error in running finalizer", captured)
+            @test timedwait(30) do
+                remotecall_fetch(pid, rid) do id
+                    lock(DistributedNext.CTX[].client_refs.lock) do
+                        !haskey(DistributedNext.CTX[].pgrp.refs, id)
+                    end
+                end
+            end === :ok
+        end
+    finally
+        rmprocs(procs_added)
+    end
+end
+
 # Run function on process holding the data to only serialize the result of f.
 # This becomes useful for things that cannot be serialized (e.g. running tasks)
 # or that would be unnecessarily big if serialized.

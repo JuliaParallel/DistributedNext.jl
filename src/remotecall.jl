@@ -303,12 +303,23 @@ function publish_del_msg!(w::Worker, msg)
 end
 
 function process_worker(rr)
-    w = worker_from_id(rr.where)::Worker
+    pid = rr.where
     msg = (remoteref_id(rr), myid())
 
-    # Needs to acquire a lock on the del_msg queue
+    # Both worker lookup and publication acquire locks. In particular,
+    # worker_from_id may wait on the process registries, which is forbidden
+    # when finalize_ref calls us from a GC finalizer.
     T = Threads.@spawn begin
-        publish_del_msg!($w, $msg)
+        id_in_procs($pid) || return
+        w = try
+            worker_from_id($pid)::Worker
+        catch err
+            # A worker can disappear after the connectivity check. Its remote
+            # references disappeared with it, so no deletion remains to send.
+            err isa ProcessExitedException || rethrow()
+            return
+        end
+        publish_del_msg!(w, $msg)
     end
     Base.errormonitor(T)
 
