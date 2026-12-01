@@ -29,15 +29,16 @@ ClusterSerializer(io::IO) = ClusterSerializer{typeof(io)}(io)
 
 function object_number(s::ClusterSerializer, @nospecialize(l))
     ctx = CTX[]
-    if haskey(ctx.object_numbers, l)
-        return ctx.object_numbers[l]
-    end
-    # a hash function that always gives the same number to the same
-    # object on the same machine, and is unique over all machines.
-    ln = ctx.obj_number_salt[]+(UInt64(myid())<<44)
-    ctx.obj_number_salt[] += 1
-    ctx.object_numbers[l] = ln
-    return ln::UInt64
+    existing = get(ctx.object_numbers, l, nothing)
+    existing === nothing || return existing::UInt64
+    # WeakKeyDict holds its lock while evaluating the default and inserting
+    # it. Distinct socket serializers share this counter, so assigning an ID
+    # must be part of the same transaction as publishing its object mapping.
+    return get!(ctx.object_numbers, l) do
+        ln = ctx.obj_number_salt[]+(UInt64(myid())<<44)
+        ctx.obj_number_salt[] += 1
+        ln
+    end::UInt64
 end
 
 function lookup_object_number(s::ClusterSerializer, n::UInt64)

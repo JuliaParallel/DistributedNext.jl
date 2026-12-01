@@ -17,6 +17,37 @@ function call_on(f, wid, tid)
     end
 end
 
+@testset "Concurrent serializers preserve closure identities across workers" begin
+    # Each socket has its own serializer lock, but object IDs are process-wide.
+    # Send disjoint fresh closure types concurrently, then swap destinations so
+    # both receivers must resolve IDs assigned by the other serializer.
+    procs_added = addprocs(2; exeflags)
+    try
+        @everywhere [myid(); procs_added] serializer_packet_values(fs) =
+            [Base.invokelatest(f, 1) for f in fs]
+        n = 1000
+        fs = [Core.eval(Main, :((x::Int) -> x + $i)) for i in 1:2n]
+        packets = (fs[1:n], fs[n+1:2n])
+        for destinations in ((1, 2), (2, 1))
+            answers = Vector{Any}(undef, 2)
+            Threads.@threads :static for j in 1:2
+                answers[j] = try
+                    remotecall_fetch(serializer_packet_values, procs_added[j],
+                                     packets[destinations[j]])
+                catch err
+                    err
+                end
+            end
+            for j in 1:2
+                k = destinations[j]
+                @test answers[j] == collect((k-1)*n+2:k*n+1)
+            end
+        end
+    finally
+        rmprocs(procs_added)
+    end
+end
+
 # Run function on process holding the data to only serialize the result of f.
 # This becomes useful for things that cannot be serialized (e.g. running tasks)
 # or that would be unnecessarily big if serialized.
